@@ -41,8 +41,10 @@ export class MessagingService implements OnModuleInit {
         // Safe because handleMessage catches every error itself.
         void this.handleMessage(queue, msg, handler);
       },
-      // Auto-ack: RabbitMQ deletes the message the moment it hands it to us.
-      { noAck: true },
+      // { noAck: true },
+
+      // Manual ack: RabbitMQ keeps the message (Unacked) until we ack or nack it.
+      { noAck: false },
     );
     this.logger.log(`Consuming from "${queue}"`);
   }
@@ -52,15 +54,29 @@ export class MessagingService implements OnModuleInit {
     msg: ConsumeMessage,
     handler: (payload: T) => Promise<void>,
   ): Promise<void> {
+    // 1. Bad JSON will never succeed, no matter how often we retry -> discard it.
+    let payload: T;
     try {
-      // Bytes -> string -> object (the reverse of publish). Inside try: bad JSON must not crash the worker.
-      const payload = JSON.parse(msg.content.toString()) as T;
+      // Bad JSON must not crash the worker.
+      payload = JSON.parse(msg.content.toString()) as T;
+    } catch {
+      this.logger.error(`Invalid JSON on "${queue}" — discarding`);
+      this.channel.nack(msg, false, false); // requeue = false
+      return;
+    }
+
+    // 2. Run the handler. Success -> ack. Failure -> give it back for another try.
+    try {
       await handler(payload);
+      this.channel.ack(msg);
     } catch (err) {
-      // For now we only log. The message is already gone (noAck) — Lesson 6.
-      this.logger.error(
-        `Handler failed on "${queue}": ${(err as Error).message}`,
+      this.logger.warn(
+        `Handler failed on "${queue}" (redelivered=${msg.fields.redelivered}): ${(err as Error).message} — requeueing`,
       );
+      this.channel.nack(msg, false, true); // requeue = true
+      // 3. nack(msg, false, true) means nack(message, allUpTo, requeue):
+      // - allUpTo = false: only this one message
+      //   - requeue = true: put it back in the queue
     }
   }
 }
